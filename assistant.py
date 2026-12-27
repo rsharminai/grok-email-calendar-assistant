@@ -2,13 +2,15 @@
 """
 Personal Email & Calendar Assistant
 Scans Gmail for potential events and creates them in Google Calendar.
+Enhanced with better parsing, time extraction, and deduplication.
 """
 
 import os
 import re
-import json
+import base64
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional
+from email.utils import parsedate_to_datetime
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -33,8 +35,11 @@ SCOPES = [
 EVENT_KEYWORDS = [
     "meeting", "call", "appointment", "interview", "conference",
     "zoom", "teams", "google meet", "schedule", "invite", "event",
-    "webinar", "workshop", "lunch", "dinner", "coffee"
+    "webinar", "workshop", "lunch", "dinner", "coffee", "deadline",
+    "due", "reminder", "appointment"
 ]
+
+TIMEZONE = pytz.timezone("America/New_York")  # Change to your timezone
 
 
 def authenticate() -> Credentials:
@@ -71,11 +76,31 @@ def get_calendar_service(creds: Credentials):
     return build("calendar", "v3", credentials=creds)
 
 
-def fetch_recent_emails(service, max_results: int = 15, days: int = 7) -> List[Dict]:
+def extract_body(payload: Dict) -> str:
+    """Recursively extract plain text body from email payload."""
+    if "body" in payload and "data" in payload["body"]:
+        try:
+            return base64.urlsafe_b64decode(payload["body"]["data"]).decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+
+    if "parts" in payload:
+        for part in payload["parts"]:
+            if part.get("mimeType") == "text/plain":
+                body = extract_body(part)
+                if body:
+                    return body
+            # Recurse into multipart
+            body = extract_body(part)
+            if body:
+                return body
+    return ""
+
+
+def fetch_recent_emails(service, max_results: int = 20, days: int = 7) -> List[Dict]:
     """Fetch recent emails from the last N days."""
     try:
-        # Query for recent emails
-        query = f"newer_than:{days}d"
+        query = f"newer_than:{days}d -category:promotions -category:social"
         results = service.users().messages().list(
             userId="me", q=query, maxResults=max_results
         ).execute()
@@ -92,25 +117,14 @@ def fetch_recent_emails(service, max_results: int = 15, days: int = 7) -> List[D
             from_addr = next((h["value"] for h in headers if h["name"].lower() == "from"), "Unknown")
             date_header = next((h["value"] for h in headers if h["name"].lower() == "date"), "")
 
-            # Extract body (simple version - prefer plain text)
-            body = ""
-            payload = msg_data.get("payload", {})
-            if "parts" in payload:
-                for part in payload["parts"]:
-                    if part.get("mimeType") == "text/plain" and "data" in part.get("body", {}):
-                        import base64
-                        body = base64.urlsafe_b64decode(part["body"]["data"]).decode("utf-8", errors="ignore")
-                        break
-            elif "body" in payload and "data" in payload["body"]:
-                import base64
-                body = base64.urlsafe_b64decode(payload["body"]["data"]).decode("utf-8", errors="ignore")
+            body = extract_body(msg_data.get("payload", {}))
 
             emails.append({
                 "id": msg["id"],
                 "subject": subject,
                 "from": from_addr,
                 "date": date_header,
-                "body": body[:2000],  # Limit body length
+                "body": body[:3000],
                 "snippet": msg_data.get("snippet", "")
             })
 
@@ -120,19 +134,44 @@ def fetch_recent_emails(service, max_results: int = 15, days: int = 7) -> List[D
         return []
 
 
+def extract_time_from_text(text: str, base_date: datetime) -> Optional[datetime]:
+    """Try to extract a specific time from text and combine with base_date."""
+    time_patterns = [
+        r"\b(\d{1,2}:\d{2}\s*(?:am|pm)?)\b",
+        r"\b(\d{1,2}\s*(?:am|pm))\b",
+        r"\bat\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b",
+    ]
+    for pattern in time_patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            time_str = match.group(1)
+            try:
+                # Parse time and combine with date
+                parsed_time = date_parser.parse(time_str, fuzzy=True)
+                combined = base_date.replace(
+                    hour=parsed_time.hour,
+                    minute=parsed_time.minute,
+                    second=0,
+                    microsecond=0
+                )
+                return TIMEZONE.localize(combined) if combined.tzinfo is None else combined
+            except Exception:
+                continue
+    return None
+
+
 def extract_potential_events(emails: List[Dict]) -> List[Dict]:
     """Extract potential calendar events from emails using heuristics."""
     events = []
-    now = datetime.now(pytz.UTC)
+    now = datetime.now(TIMEZONE)
 
     for email in emails:
         text = f"{email['subject']} {email['snippet']} {email['body']}".lower()
 
-        # Check if email contains event keywords
         if not any(keyword in text for keyword in EVENT_KEYWORDS):
             continue
 
-        # Try to find dates in the text
+        # Date patterns
         date_patterns = [
             r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b",
             r"\b(\d{4}-\d{2}-\d{2})\b",
@@ -146,49 +185,62 @@ def extract_potential_events(emails: List[Dict]) -> List[Dict]:
             matches = re.findall(pattern, text, re.IGNORECASE)
             found_dates.extend(matches)
 
-        # Try to parse a date
         event_date = None
-        for date_str in found_dates[:3]:  # Try first few matches
+        for date_str in found_dates[:5]:
             try:
                 parsed = date_parser.parse(date_str, fuzzy=True, default=now)
-                if parsed > now - timedelta(days=1):  # Not too far in the past
+                if parsed.tzinfo is None:
+                    parsed = TIMEZONE.localize(parsed)
+                if parsed > now - timedelta(days=1):
                     event_date = parsed
                     break
             except (ValueError, OverflowError):
                 continue
 
-        if event_date:
-            # Default to 1 hour duration if no end time found
-            start_time = event_date
-            end_time = start_time + timedelta(hours=1)
+        if not event_date:
+            continue
 
-            events.append({
-                "email_id": email["id"],
-                "subject": email["subject"],
-                "from": email["from"],
-                "summary": email["subject"][:100],
-                "description": f"Extracted from email from {email['from']}\n\n{email['snippet']}",
-                "start": start_time,
-                "end": end_time,
-                "source_snippet": email["snippet"][:200]
-            })
+        # Try to extract specific time
+        start_time = extract_time_from_text(text, event_date) or event_date.replace(hour=10, minute=0)  # Default 10 AM
+        end_time = start_time + timedelta(hours=1)
 
-    return events
+        # Simple deduplication key
+        dedup_key = f"{email['subject'][:50].lower()}_{start_time.date()}"
+
+        events.append({
+            "email_id": email["id"],
+            "subject": email["subject"],
+            "from": email["from"],
+            "summary": email["subject"][:100],
+            "description": f"Extracted from email from {email['from']}\n\nSnippet: {email['snippet']}",
+            "start": start_time,
+            "end": end_time,
+            "source_snippet": email["snippet"][:200],
+            "dedup_key": dedup_key
+        })
+
+    # Deduplicate
+    unique = {}
+    for e in events:
+        if e["dedup_key"] not in unique:
+            unique[e["dedup_key"]] = e
+    return list(unique.values())
 
 
 def create_calendar_event(service, event: Dict) -> Optional[str]:
     """Create an event in Google Calendar."""
     try:
+        tz_name = str(event["start"].tzinfo) if event["start"].tzinfo else str(TIMEZONE)
         calendar_event = {
             "summary": event["summary"],
             "description": event["description"],
             "start": {
                 "dateTime": event["start"].isoformat(),
-                "timeZone": str(event["start"].tzinfo) if event["start"].tzinfo else "UTC",
+                "timeZone": tz_name,
             },
             "end": {
                 "dateTime": event["end"].isoformat(),
-                "timeZone": str(event["end"].tzinfo) if event["end"].tzinfo else "UTC",
+                "timeZone": tz_name,
             },
         }
 
@@ -216,7 +268,7 @@ def display_events(events: List[Dict]):
     table.add_column("Snippet", style="white")
 
     for i, event in enumerate(events, 1):
-        when = event["start"].strftime("%Y-%m-%d %H:%M")
+        when = event["start"].strftime("%Y-%m-%d %H:%M %Z")
         table.add_row(
             str(i),
             event["summary"][:50],
