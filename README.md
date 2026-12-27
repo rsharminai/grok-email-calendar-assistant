@@ -3,10 +3,12 @@
 A Python script that connects to your Gmail and Google Calendar to extract event information from emails and create calendar events.
 
 ## Features
-- Scans recent emails for potential events (meetings, calls, appointments)
-- Extracts dates, times, subjects, and descriptions using smart parsing
-- Creates events in your Google Calendar with confirmation
+- Scans recent emails (excludes promotions/social) for potential events (meetings, calls, appointments, deadlines)
+- Extracts dates, times, subjects, and descriptions using smart heuristics
+- Creates events in your Google Calendar with user confirmation
+- Deduplicates similar events
 - Handles OAuth authentication securely
+- Better nested email body extraction
 - Extensible for AI-powered extraction (plug in Grok, OpenAI, etc.)
 
 ## Prerequisites
@@ -38,7 +40,10 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 3. Run the Assistant
+### 3. Configure Timezone
+Edit the `TIMEZONE` variable at the top of `assistant.py` to match your local timezone (e.g., `pytz.timezone("America/Los_Angeles")`).
+
+### 4. Run the Assistant
 ```bash
 python assistant.py
 ```
@@ -48,21 +53,23 @@ On first run, a browser window will open for Google authorization. Grant the req
 ## Usage
 The script provides an interactive menu:
 1. Scan recent emails for events
-2. List potential events found
-3. Create selected events in Calendar
-4. View upcoming calendar events
+2. View upcoming calendar events
+3. Exit
+
+When scanning, it shows potential events in a table. You can select which ones to add to your calendar.
 
 ## Security Notes
-- `credentials.json` and `token.json` contain sensitive data — never commit them to Git
+- `credentials.json` and `token.json` contain sensitive data — never commit them to Git (they are in `.gitignore`)
 - The app only requests the minimal scopes needed
-- You can revoke access anytime in your Google Account settings
+- You can revoke access anytime in your Google Account settings → Security → Third-party access
 
 ## Extending with AI
-To improve extraction, integrate an LLM (e.g., xAI Grok API, OpenAI). Modify the `extract_events_from_email` function to send email content to the model and parse structured JSON output.
+To improve extraction accuracy, integrate an LLM (e.g., xAI Grok API). Modify the `extract_potential_events` function to send email content to the model and parse structured JSON output for precise date/time/location.
 
 ## Troubleshooting
 - If authentication fails, delete `token.json` and re-run
 - Ensure the OAuth consent screen has your email as a test user
 - Check that both APIs are enabled in the Cloud Console
+- Adjust the `days` and `max_results` parameters in `fetch_recent_emails` if needed
 
-Built with guidance from Grok. Feel free to customize!
+Built with guidance from Grok. Feel free to customize and automate further (e.g., with cron or GitHub Actions)!
